@@ -1,10 +1,12 @@
 name: Release build
 
 # Every push to main builds the release installer and both programs,
-# uploaded as workflow artifacts to download and try. This never creates
-# a GitHub release and never signs: the signed, published release stays
-# the tag flow in release.yml (push a v<version> tag matching the
-# workspace version), exactly as in crafter-station/Muelle.
+# uploaded as workflow artifacts and published to a rolling `preview`
+# prerelease on the Releases tab (recreated each push with the new
+# build). Nothing here signs or publishes a real release: the signed,
+# published release stays the tag flow in release.yml (push a v<version>
+# tag matching the workspace version), exactly as in
+# crafter-station/Muelle.
 
 on:
   push:
@@ -26,6 +28,9 @@ jobs:
 
   release:
     needs: check
+    # Only this job may update the rolling preview release.
+    permissions:
+      contents: write
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -74,3 +79,18 @@ jobs:
           path: artifacts/
           if-no-files-found: error
           retention-days: 90
+
+      # One rolling prerelease, recreated per push so its tag always
+      # points at the latest main and its assets are the newest build.
+      # Prereleases are never offered by the in-app updater.
+      - name: Update the rolling preview release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete preview --yes --cleanup-tag 2>$null
+          $null = $LASTEXITCODE
+          $notes = "Unsigned rolling preview built from main at $env:GITHUB_SHA (workflow run $env:GITHUB_RUN_ID). For testing only: not a signed release and not offered by the in-app updater."
+          gh release create preview artifacts/Muelle-Setup.exe artifacts/muelle.exe artifacts/muelle-settings.exe --prerelease --title "Preview (latest main)" --notes $notes --target $env:GITHUB_SHA
+          if ($LASTEXITCODE) { throw 'failed to update the preview release' }
+          "Preview release: https://github.com/$env:GITHUB_REPOSITORY/releases/tag/preview" >> $env:GITHUB_STEP_SUMMARY
