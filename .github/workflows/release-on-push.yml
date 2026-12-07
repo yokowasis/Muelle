@@ -1,0 +1,76 @@
+name: Release build
+
+# Every push to main builds the release installer and both programs,
+# uploaded as workflow artifacts to download and try. This never creates
+# a GitHub release and never signs: the signed, published release stays
+# the tag flow in release.yml (push a v<version> tag matching the
+# workspace version), exactly as in crafter-station/Muelle.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A newer push supersedes a build still running for the previous one.
+concurrency:
+  group: release-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/settings/pnpm-lock.yaml
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read the workspace version
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).packages |
+            Where-Object name -eq 'muelle' | Select-Object -ExpandProperty version
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Install settings dependencies
+        working-directory: apps/settings
+        run: pnpm install --frozen-lockfile
+
+      # Unsigned by construction: no signing key in the environment, so
+      # build-installer.ps1 disables the updater artifacts.
+      - name: Build the release installer
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ''
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: ./scripts/build-installer.ps1
+
+      - name: Collect the release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          Copy-Item "target/release/bundle/nsis/Muelle_${env:VERSION}_x64-setup.exe" artifacts/Muelle-Setup.exe
+          Copy-Item target/release/muelle.exe artifacts/
+          Copy-Item target/release/muelle-settings.exe artifacts/
+
+      - name: Upload the release build
+        uses: actions/upload-artifact@v7
+        with:
+          name: muelle-${{ env.VERSION }}-${{ github.sha }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 90
