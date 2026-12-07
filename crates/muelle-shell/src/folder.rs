@@ -1,7 +1,12 @@
 //! A folder's contents as Explorer lists them, for the dock's folder menu,
 //! and the standard dialog to choose that folder.
 
-use std::{cmp::Ordering, fs, io, os::windows::fs::MetadataExt};
+use std::{
+    cmp::Ordering,
+    fs, io,
+    os::windows::fs::MetadataExt,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use windows::{
     Win32::{
@@ -16,7 +21,8 @@ use windows::{
                 Common::COMDLG_FILTERSPEC, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
                 FOS_NODEREFERENCELINKS, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
                 IShellItem, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_DISPLAYNAME,
-                SHGFI_ICON, SHGFI_SMALLICON, SHGetFileInfoW, SIGDN_FILESYSPATH, StrCmpLogicalW,
+                SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGetFileInfoW, SIGDN_FILESYSPATH,
+                StrCmpLogicalW,
             },
             WindowsAndMessaging::DestroyIcon,
         },
@@ -37,51 +43,113 @@ pub struct FolderItem {
     /// when Explorer hides extensions.
     pub name: String,
     pub is_folder: bool,
-    /// Explorer's small icon, `None` if the shell has none.
+    /// When the item itself was last modified (a shortcut's own date, not
+    /// its target's); the epoch when that cannot be read.
+    pub modified: SystemTime,
+    /// Explorer's icon, `None` if the shell has none.
     pub icon: Option<IconImage>,
 }
 
-/// The items of `folder`: folders first, then files, each in Explorer's
-/// order ("2" before "10"). Hidden and system items are left out, as in
-/// Explorer by default (`desktop.ini`).
+/// The most recent `limit` items of `folder`, oldest first: the newest
+/// item comes last, right beside the dock icon that opened the menu.
+/// Folders and files are mixed by date. Hidden and system items are left
+/// out, as in Explorer by default (`desktop.ini`). With `large_icons`,
+/// each icon is the shell's large icon instead of its small one.
+///
+/// Selecting the most recent has to see every entry, so enumerating
+/// `folder` costs O(n) in its size either way; what the limit saves is the
+/// shell work per item. The first pass asks the shell for nothing — a
+/// directory entry's metadata is enough to filter, date and order every
+/// item — and only the `limit` items finally shown get their exact
+/// Explorer display name and icon. A folder with far more items than
+/// `limit` therefore costs little more than one with exactly `limit`.
 ///
 /// Requires COM to be initialized on the calling thread.
-pub fn list(folder: &str) -> io::Result<Vec<FolderItem>> {
-    let mut items: Vec<FolderItem> = fs::read_dir(folder)?
+pub fn list(folder: &str, limit: usize, large_icons: bool) -> io::Result<Vec<FolderItem>> {
+    let items: Vec<FolderItem> = fs::read_dir(folder)?
         .filter_map(Result::ok)
-        .filter(|entry| {
-            entry.metadata().is_ok_and(|meta| {
-                meta.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) == 0
-            })
-        })
-        .map(|entry| {
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            if meta.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0 {
+                return None;
+            }
             let path = entry.path();
             // Through links too: a junction to a folder opens like one.
             let is_folder = fs::metadata(&path).is_ok_and(|meta| meta.is_dir());
-            let path = path.to_string_lossy().into_owned();
-            let (name, icon) = shell_info(&path);
-            FolderItem {
-                name: name.unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned()),
-                path,
+            Some(FolderItem {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                path: path.to_string_lossy().into_owned(),
                 is_folder,
-                icon,
-            }
+                modified: meta.modified().unwrap_or(UNIX_EPOCH),
+                icon: None,
+            })
         })
         .collect();
-    items.sort_by(explorer_order);
+    let mut items = select_recent(items, limit);
+    for item in &mut items {
+        if let Some(name) = display_name(&item.path) {
+            item.name = name;
+        }
+        item.icon = shell_icon(&item.path, large_icons);
+    }
     Ok(items)
 }
 
-fn explorer_order(a: &FolderItem, b: &FolderItem) -> Ordering {
-    b.is_folder.cmp(&a.is_folder).then_with(|| {
+/// Keeps the `limit` most recently modified items and returns them oldest
+/// first, so the newest is the last item. Equal dates keep Explorer's
+/// logical name order (and so end up reversed with the rest).
+fn select_recent(mut items: Vec<FolderItem>, limit: usize) -> Vec<FolderItem> {
+    items.sort_by(recent_order);
+    items.truncate(limit);
+    items.reverse();
+    items
+}
+
+fn recent_order(a: &FolderItem, b: &FolderItem) -> Ordering {
+    b.modified.cmp(&a.modified).then_with(|| {
         // SAFETY: Both strings live for the call.
         unsafe { StrCmpLogicalW(&HSTRING::from(&a.name), &HSTRING::from(&b.name)) }.cmp(&0)
     })
 }
 
-/// The display name and small icon the shell gives `path`.
-fn shell_info(path: &str) -> (Option<String>, Option<IconImage>) {
+/// The display name the shell gives `path`: without `.lnk`, and without
+/// the extension when Explorer hides extensions.
+fn display_name(path: &str) -> Option<String> {
     let mut info = SHFILEINFOW::default();
+    // SAFETY: `info` is a buffer of the declared size, owned by this call.
+    let found = unsafe {
+        SHGetFileInfoW(
+            &HSTRING::from(path),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&raw mut info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_DISPLAYNAME,
+        )
+    };
+    if found == 0 {
+        return None;
+    }
+    let length = info
+        .szDisplayName
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(info.szDisplayName.len());
+    let name = String::from_utf16_lossy(&info.szDisplayName[..length]);
+    (!name.is_empty()).then_some(name)
+}
+
+/// The shell's icon for `path` — its large icon, or its small one when
+/// `large` is false — or `None` if the shell has none. Asked through
+/// `SHGetFileInfo`, a shortcut shows its target's icon with the shortcut
+/// overlay, as in Explorer.
+fn shell_icon(path: &str, large: bool) -> Option<IconImage> {
+    let mut info = SHFILEINFOW::default();
+    let flags = SHGFI_ICON
+        | if large {
+            SHGFI_LARGEICON
+        } else {
+            SHGFI_SMALLICON
+        };
     // SAFETY: `info` is a buffer of the declared size; the icon written to it
     // is ours and destroyed below.
     let found = unsafe {
@@ -90,27 +158,18 @@ fn shell_info(path: &str) -> (Option<String>, Option<IconImage>) {
             FILE_FLAGS_AND_ATTRIBUTES(0),
             Some(&raw mut info),
             size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_SMALLICON | SHGFI_DISPLAYNAME,
+            flags,
         )
     };
-    if found == 0 {
-        return (None, None);
+    if found == 0 || info.hIcon.is_invalid() {
+        return None;
     }
-    let icon = (!info.hIcon.is_invalid()).then(|| {
-        let image = icon_image(info.hIcon);
-        // SAFETY: SHGetFileInfo gave us this icon; it is not used afterward.
-        unsafe {
-            let _ = DestroyIcon(info.hIcon);
-        }
-        image
-    });
-    let length = info
-        .szDisplayName
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(info.szDisplayName.len());
-    let name = String::from_utf16_lossy(&info.szDisplayName[..length]);
-    ((!name.is_empty()).then_some(name), icon.flatten())
+    let image = icon_image(info.hIcon);
+    // SAFETY: SHGetFileInfo gave us this icon; it is not used afterward.
+    unsafe {
+        let _ = DestroyIcon(info.hIcon);
+    }
+    image
 }
 
 /// Asks for a folder with the standard Windows dialog, opened at `initial`;
@@ -218,11 +277,12 @@ fn pick_in_apartment(
 mod tests {
     use super::*;
 
-    fn item(name: &str, is_folder: bool) -> FolderItem {
+    fn item(name: &str, is_folder: bool, days: u64) -> FolderItem {
         FolderItem {
             path: name.into(),
             name: name.into(),
             is_folder,
+            modified: UNIX_EPOCH + std::time::Duration::from_secs(days * 86_400),
             icon: None,
         }
     }
@@ -243,17 +303,28 @@ mod tests {
     }
 
     #[test]
-    fn explorer_order_should_put_folders_first_then_sort_numbers_by_value() {
-        let mut items = [
-            item("file10", false),
-            item("Zeta", true),
-            item("file2", false),
-            item("alpha", true),
-            item("Beta", false),
+    fn select_recent_should_keep_the_newest_and_put_the_newest_last() {
+        // Folders and files mixed by date; day 1 is the oldest.
+        let items = vec![
+            item("file10", false, 5),
+            item("Zeta", true, 9),
+            item("file2", false, 9),
+            item("alpha", true, 1),
+            item("Beta", false, 7),
         ];
-        items.sort_by(explorer_order);
+        let kept = select_recent(items, 3);
+        let names: Vec<&str> = kept.iter().map(|item| item.name.as_str()).collect();
+        // The three newest are Beta (7) and the two of day 9; shown
+        // oldest first, newest last.
+        assert_eq!(names, ["Beta", "Zeta", "file2"]);
+    }
+
+    #[test]
+    fn select_recent_should_sort_equal_dates_by_logical_name() {
+        let mut items = [item("file10", false, 4), item("file2", false, 4)];
+        items.sort_by(recent_order);
         let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
-        assert_eq!(names, ["alpha", "Zeta", "Beta", "file2", "file10"]);
+        assert_eq!(names, ["file2", "file10"]);
     }
 
     #[test]
@@ -273,13 +344,15 @@ mod tests {
                 FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_HIDDEN),
             )?;
         }
-        let items = list(&root.to_string_lossy())?;
+        let items = list(&root.to_string_lossy(), usize::MAX, false)?;
         let _ = fs::remove_dir_all(&root);
-        let found: Vec<(bool, bool)> = items
+        // Order is by date here, so compare as a set.
+        let mut found: Vec<(bool, bool)> = items
             .iter()
             .map(|item| (item.is_folder, item.path.ends_with("note.txt")))
             .collect();
-        assert_eq!(found, [(true, false), (false, true)]);
+        found.sort();
+        assert_eq!(found, [(false, true), (true, false)]);
         Ok(())
     }
 }
