@@ -51,7 +51,7 @@ use crate::{menu::Placement, strings::text};
 
 /// Most recent items listed per folder; the menu is a quick way to the
 /// newest things in the folder, not a full folder browser.
-const MAX_ITEMS: usize = 20;
+const MAX_ITEMS: usize = 10;
 /// Longest name shown; longer ones end in "…".
 const NAME_CHARS: usize = 64;
 /// Row sizes in logical pixels (at 96 dpi), scaled by the display's dpi.

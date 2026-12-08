@@ -40,7 +40,7 @@ copia la sección de la versión que se publica a la release de GitHub.
   while the window repaints, now uses a full-resolution copy instead of the
   half-resolution one the animation flies (#138). The copy is compressed
   without loss, about 0.8 MB for a 1080p window.
-- The shortcuts folder's menu now shows the 20 most recently modified
+- The shortcuts folder's menu now shows the 10 most recently modified
   items, folders and files mixed by date, with the newest at the bottom,
   beside the dock icon. Its rows are owner-drawn with large (32 px) icons
   and larger text; names and icons are asked of the shell only for the
@@ -80,7 +80,7 @@ copia la sección de la versión que se publica a la release de GitHub.
   copia a resolución completa en lugar de la de media resolución con la que
   vuela la animación (#138). La copia se guarda comprimida sin pérdida, unos
   0,8 MB para una ventana de 1080p.
-- El menú de la carpeta de accesos directos muestra ahora los 20 elementos
+- El menú de la carpeta de accesos directos muestra ahora los 10 elementos
   modificados más recientemente, carpetas y archivos mezclados por fecha,
   con el más nuevo abajo, junto al icono del Dock. Sus filas se dibujan a
   mano con iconos grandes (32 px) y texto mayor; los nombres y los iconos
